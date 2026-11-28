@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -98,6 +99,9 @@ func (l *Logger) Close() error {
 // (auditCmd treats any non-IsNotExist error as fatal, so the whole audit
 // feature was unreadable until the file was hand-edited). A torn tail no longer
 // aborts the read, so auditCmd needs no change.
+//
+// Lines are read without a length cap: a long-but-valid entry (a large intent or
+// target string) is data, not a parse failure, and must not end the traversal.
 func Read(path string) ([]Entry, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -105,24 +109,34 @@ func Read(path string) ([]Entry, error) {
 	}
 	defer f.Close()
 	var entries []Entry
-	s := bufio.NewScanner(f)
-	// A single audit line is well under the default 64KiB scan limit, but raise
-	// it anyway so a large intent string can never make a valid line unscannable.
-	s.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-	for s.Scan() {
-		line := s.Bytes()
-		if len(line) == 0 {
-			continue
+	// Read with a bufio.Reader rather than a bufio.Scanner: Scanner enforces a
+	// maximum token size (1 MiB here), and an oversized line made Scan stop with
+	// bufio.ErrTooLong, which ended the loop silently — the oversized entry AND
+	// every entry after it were dropped while Read still returned a nil error, so
+	// `agentgate audit` printed a partial trail and exited 0. ReadString has no
+	// line-length cap, so no line is unscannable and the trail stays complete.
+	// The intent string is supplied by the agent/operator, so a large value is
+	// reachable in practice.
+	r := bufio.NewReader(f)
+	for {
+		line, readErr := r.ReadString('\n')
+		if trimmed := strings.TrimSpace(line); trimmed != "" {
+			var e Entry
+			if err := json.Unmarshal([]byte(trimmed), &e); err == nil {
+				entries = append(entries, e)
+			}
+			// A malformed/truncated line is skipped and the rest still returned —
+			// a torn tail must not make the whole audit feature unreadable.
 		}
-		var e Entry
-		if err := json.Unmarshal(line, &e); err != nil {
-			// Skip the malformed/truncated line and keep going — a torn tail
-			// must not make the whole audit feature unreadable.
-			continue
+		if readErr != nil {
+			if readErr == io.EOF {
+				break
+			}
+			// A genuine read error is NOT a clean end of file: return what was
+			// read together with the error so the caller cannot present a
+			// silently truncated trail as complete.
+			return entries, readErr
 		}
-		entries = append(entries, e)
 	}
-	// Return the valid entries with a nil error so auditCmd prints them even
-	// when the file had a torn tail; per the fix, a bad line no longer aborts.
 	return entries, nil
 }

@@ -4,6 +4,46 @@ All notable changes to AgentGate are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project adheres
 to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.15.0] - 2026-11-28
+
+A fix train from the v0.15.0 source bug-hunt: four fixes, no new surface, no new
+deps. No live GitHub demand drove this (0 open issues, 0 forks); scope is
+anchored on defects reproduced against the shipped v0.14.0 binary, not invented
+demand. Two of the four are fail-open: a policy typo widened a rule, and a
+capitalised host slipped past a deny rule.
+
+### Fixed
+
+- **A misspelled policy key is now a parse error instead of a silently wider
+  rule** (`fix-policy-unknown-key-fail-open`). `Parse` used `yaml.Unmarshal`,
+  which ignores keys the structs do not know, and every zero value it falls back
+  to means a WIDER match: `scop:` dropped a write rule's confinement (the
+  in-scope-symlink-to-/etc then resolved to allow), and a misspelled `match:`
+  dropped the predicate entirely so the rule allowed any exec. Decoding now uses
+  `dec.KnownFields(true)`, so the typo names itself at parse time and reaches
+  `policy` / `check` / `run` as a non-zero exit. Every shipped policy file still
+  parses, and an empty policy file still parses as an empty policy.
+- **net_egress hosts match case-insensitively**
+  (`fix-net-egress-host-case-bypass`). DNS names are case-insensitive (RFC 4343)
+  and the proxy forwards the client's host string verbatim, but matching compared
+  it case-sensitively: a deny rule for `telemetry.evil.example` let
+  `TELEMETRY.EVIL.EXAMPLE:443` through to the default, and an upper-case spelling
+  of an allowed host fell through too. Host patterns are now folded before
+  matching; exec command lines and fs_write paths keep case-sensitive globs, and
+  the v0.11.0 host-boundary guarantees (no prefix/suffix/substring splicing) are
+  unchanged.
+- **`agentgate audit` no longer truncates the trail at an oversized line**
+  (`fix-audit-oversized-line-truncation`). `Read` scanned with a 1 MiB
+  `bufio.Scanner` cap; a longer valid entry made `Scan` stop with `ErrTooLong`,
+  and the loop ended silently, dropping that entry and every entry after it while
+  returning a nil error — a partial trail printed at exit 0. Lines are now read
+  without a length cap; a genuinely malformed line is still skipped, and a real
+  read error is returned instead of being reported as a clean end of file.
+- **The invalid-decision parse error names the 1-based rule position**
+  (`fix-policy-decision-error-index`). `validate()` formatted the 0-based loop
+  variable, so the first bad decision was reported as `rule 0` — an index no
+  table prints — while the neighbouring invalid-action error already used `i+1`.
+
 ## [0.14.0] - 2026-10-24
 
 A fix train from the v0.14.0 source bug-hunt: three fixes, no new surface, no new

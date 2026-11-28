@@ -6,7 +6,9 @@
 package policy
 
 import (
+	"bytes"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -82,9 +84,21 @@ func Load(path string) (*Policy, error) {
 }
 
 // Parse builds a Policy from raw YAML.
+//
+// Decoding is STRICT: an unknown key is a parse error, not a silently dropped
+// field. yaml.Unmarshal ignores keys the structs do not know, and every zero
+// value it falls back to means a WIDER rule — a misspelled `scope:` removes the
+// write confinement, a misspelled `target_glob:` matches every target, and a
+// misspelled `match:` drops the predicate entirely (allow any exec). An operator
+// typo therefore used to widen the very rule they meant to tighten, with no
+// warning. KnownFields makes the typo loud at parse time instead.
 func Parse(data []byte) (*Policy, error) {
 	var p Policy
-	if err := yaml.Unmarshal(data, &p); err != nil {
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+	// An empty policy file decodes as io.EOF (no document), which is not an
+	// error: it is the same empty policy yaml.Unmarshal produced before.
+	if err := dec.Decode(&p); err != nil && err != io.EOF {
 		return nil, err
 	}
 	if p.Default == "" {
@@ -113,7 +127,7 @@ func (p *Policy) validate() error {
 		switch r.Decision {
 		case Allow, Deny, Ask:
 		default:
-			return fmt.Errorf("rule %d: invalid decision %q (want allow|deny|ask)", i, r.Decision)
+			return fmt.Errorf("rule %d: invalid decision %q (want allow|deny|ask)", i+1, r.Decision)
 		}
 	}
 	switch p.Default {
@@ -150,7 +164,19 @@ func (r *Rule) matches(req agentctx.GateRequest) bool {
 	// instead of being matched literally (and matching nothing). Without this,
 	// the fs_write allow rule in policy.default.yaml / policy.yaml.example was a
 	// dead letter: a literal `$PWD/**` never has the real cwd as a prefix.
-	return globMatch(os.ExpandEnv(r.Match.TargetGlob), req.Target)
+	pattern, target := os.ExpandEnv(r.Match.TargetGlob), req.Target
+	if req.Action == agentctx.ActionNetEgress {
+		// Host names are case-insensitive (RFC 4343): a resolver and Go's dialer
+		// treat TELEMETRY.EVIL.EXAMPLE and telemetry.evil.example as the same
+		// name, so matching the policy host case-sensitively let any casing of a
+		// denied host slip past the deny rule (and an uppercase spelling of an
+		// allowed host fall through to the default). The live proxy forwards the
+		// client's host string verbatim (internal/gate/net.go), so that casing is
+		// attacker-controlled. Fold both sides for net egress only: exec command
+		// lines and fs_write paths keep case-sensitive globs.
+		pattern, target = strings.ToLower(pattern), strings.ToLower(target)
+	}
+	return globMatch(pattern, target)
 }
 
 // globMatch matches a glob pattern against a target. It supports a trailing or

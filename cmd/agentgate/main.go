@@ -29,7 +29,7 @@ import (
 )
 
 // version is overridden at release time via -ldflags.
-var version = "0.14.0"
+var version = "0.15.0"
 
 //go:embed policy.default.yaml
 var defaultPolicy []byte
